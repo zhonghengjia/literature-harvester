@@ -50,6 +50,12 @@ def normalize_pmcid(value: Any) -> str:
             "pmc.ncbi.nlm.nih.gov", "www.ncbi.nlm.nih.gov", "europepmc.org",
         }:
             return ""
+        # OpenAlex also returns NCBI article URLs with only the numeric part.
+        # Never reinterpret a PubMed /MED/ ID or a bare number as a PMCID.
+        prefix = {"www.ncbi.nlm.nih.gov": "/pmc/articles/",
+                  "pmc.ncbi.nlm.nih.gov": "/articles/"}.get(parsed.hostname)
+        if prefix and re.fullmatch(prefix + r"[1-9][0-9]*/?", parsed.path):
+            return "PMC" + parsed.path.rstrip("/").rsplit("/", 1)[-1]
         text = parsed.path.rstrip("/").rsplit("/", 1)[-1]
     text = re.sub(r"^PMCID\s*:\s*", "", text, flags=re.I).upper()
     return text if re.fullmatch(r"PMC[1-9]\d*", text) else ""

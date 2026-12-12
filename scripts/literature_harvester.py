@@ -61,6 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
     content.add_argument("--batch-size", type=int, help="Checkpoint batch size, not total task size")
     content.add_argument("--max-seconds", type=int, help="Stop between records at this time budget; 0 has no task deadline")
     content.add_argument("--resume-index", help="Resume a content index into a new output directory")
+    content.add_argument("--repair-invalid", action="store_true",
+                         help="Retry only invalid previously extracted documents from a complete resume index")
     content.add_argument("--local-only", action="store_true", help="No network; parse identity/hash-verified local PDFs or explicit --local-html")
     content.add_argument("--local-html", help="Read one saved HTML file for a single-record manifest; implies no network and requires citation identity/body checks")
     content.add_argument("--cache-dir", help="Opt-in local PDF extraction cache; does not certify reading")
@@ -201,6 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
             extension.add_argument("--manifest", required=True)
             if name == "run-check":
                 extension.add_argument("--content-index")
+                extension.add_argument("--known-ids", help="JSON array of namespaced DOI, PMID, PMCID or OpenAlex IDs")
         elif name == "expand":
             extension.add_argument("--manifest", required=True)
             extension.add_argument("--seed", action="append", required=True, dest="seeds")
@@ -288,14 +291,17 @@ def command_research(args: argparse.Namespace) -> int:
             config.setdefault("content", {})["cache_dir"] = args.cache_dir
         directory, index = prepare_content(args.manifest, args.output_dir, config,
             local_only=args.local_only, max_records=args.max_records, batch_size=args.batch_size,
-            max_seconds=args.max_seconds, resume_index=args.resume_index, local_html=args.local_html)
+            max_seconds=args.max_seconds, resume_index=args.resume_index, local_html=args.local_html,
+            repair_invalid=args.repair_invalid)
         result = {"run_dir": str(directory), "content_index": str(directory / "content-index.json"), **index["metrics"]}
         failed = any(r["status"] != "extracted" for r in index["records"])
     elif args.command == "screen":
         directory, ledger = screen_candidates(args.manifest, args.decisions, args.output_dir, config,
             include_uncertain=args.include_uncertain)
         result = {"ledger": str(directory / "screening.json"), "manifest": str(directory / "manifest.json"),
-                  "selected_for_reading": len(ledger["included_ids"]), "decisions": len(ledger["decisions"]), "unreviewed": len(ledger["unreviewed_ids"])}
+                  "selected_for_reading": len(ledger["included_ids"]) + len(ledger["assessment_ids"]),
+                  "included": len(ledger["included_ids"]), "uncertain_for_assessment": len(ledger["assessment_ids"]),
+                  "decisions": len(ledger["decisions"]), "unreviewed": len(ledger["unreviewed_ids"])}
         failed = False
     elif args.command == "reading-pack":
         directory, pack = prepare_reading(args.document, args.output_dir, config, question=args.question,
@@ -557,16 +563,33 @@ def command_extension(args):
     elif args.command == "run-check":
         from lit_harvest.run_check import check_run
         try:
-            report = check_run(args.manifest, args.content_index)
+            report = check_run(args.manifest, args.content_index, known_ids=args.known_ids)
             result = {key: report[key] for key in ("selected_records", "discovered_records",
-                "outside_selected_queue", "search_status_counts", "pdf_status_counts", "content_status_counts")}
+                "outside_selected_queue", "search_status_counts", "pdf_status_counts", "content_status_counts",
+                "content_summary")}
+            result["outside_current_selection"] = report["inventory"]["inventory_outside_current_selection"]
             failed = (bool({"changed_pdf", "missing_pdf", "unreadable_pdf"} & report["pdf_status_counts"].keys())
-                      or "content_integrity_error" in report["content_status_counts"])
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+                      or "content_integrity_error" in report["content_status_counts"]
+                      or bool(report["content_summary"]["legacy_unbound"])
+                      or "seed_identity_error" in report["search_status_counts"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             report = {"schema_version": 1, "status": "input_error", "error": str(exc)}
             result = report
             failed = True
         directory = create_run_dir("run-check", config, args.output_dir)
+        known = report.get("inventory", {}).get("known")
+        if known:
+            from lit_harvest.inventory import recovery_plans
+            for number, plan in enumerate(recovery_plans(known, section(config, "plan_limits")), 1):
+                path = directory / f"known-lookup-{number}.json"
+                write_json(path, plan)
+                result.setdefault("lookup_plans", []).append(str(path))
+            known["lookup_plans"] = result.get("lookup_plans", [])
+            result["known_id_status_counts"] = known["identifier_status_counts"]
+            if known["assessment_decisions"]:
+                path = directory / "assessment-decisions.json"
+                write_json(path, known["assessment_decisions"])
+                result["proposed_assessment"] = str(path)
         write_json(directory / "run-check.json", report)
         result = {"report": str(directory / "run-check.json"), **result}
     elif args.command == "expand":

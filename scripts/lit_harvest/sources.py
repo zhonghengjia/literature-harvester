@@ -105,6 +105,30 @@ def _value_at(payload: Any, path: tuple[str, ...]) -> Any:
     return payload
 
 
+def openalex_page(params, token, offset, size, status):
+    """Anonymous numbered pages need an exact offset, even on a changed budget."""
+    if str(token).startswith("offset:") or (offset and not params.get("api_key") and "reported_total" in status):
+        if offset >= 10000:
+            raise HttpError("OpenAlex basic paging ends at 10000. Restart with a key for deep paging.",
+                            code="openalex_basic_page_limit")
+        size = min(size, 10000 - offset)
+        while offset % size:
+            size -= 1
+        status["paging_mode"] = "numbered"
+        return {"page": offset // size + 1, "per_page": size}
+    status["paging_mode"] = "cursor"
+    return {"cursor": token, "per_page": size}
+
+
+def openalex_next(meta, status, offset, received):
+    total = status.get("reported_total")
+    if total is not None and offset + received >= total:
+        return None
+    if status.get("paging_mode") == "numbered":
+        return f"offset:{offset + received}" if received and total is not None else None
+    return meta.get("next_cursor")
+
+
 def _json_pages(
     client: HttpClient, url: str, params: dict[str, Any], limit: int, source: str,
     *, items_path: tuple[str, ...], size_key: str, token_key: str,
@@ -123,6 +147,9 @@ def _json_pages(
         size = min(PAGE_SIZES[source], cap - len(items))
         page_params = {**params, size_key: size, token_key: token}
         try:
+            if source == "openalex":
+                page_params = {**params, **openalex_page(params, token, len(items), size, status)}
+                size = page_params["per_page"]
             if headers is None:
                 payload = client.get_json(url, page_params)
             else:
@@ -132,14 +159,23 @@ def _json_pages(
                 raise ValueError(f"{source} returned no result array")
         except Exception as exc:
             _page_error(status, exc, len(items), token)
+            status["error_type"] = getattr(exc, "code", type(exc).__name__)
             break
         status["pages"] += 1
+        total_path = {"europe_pmc": ("hitCount",), "openalex": ("meta", "count"),
+                      "crossref": ("message", "total-results"), "semantic_scholar": ("total",)}.get(source)
+        total = _value_at(payload, total_path) if total_path else None
+        if type(total) is int and total >= 0:
+            status.setdefault("reported_total", total)
+        offset = len(items)
         items.extend(batch[:cap - len(items)])
         if not batch:
             status["exhausted"] = True
             break
         if next_path:
             next_token = _value_at(payload, next_path)
+            if source == "openalex":
+                next_token = openalex_next(payload.get("meta") or {}, status, offset, len(batch))
             if next_token in (None, ""):
                 status["exhausted"] = True
                 break
@@ -163,6 +199,11 @@ def _json_pages(
                 if len(batch) < size:
                     status["exhausted"] = True
                     break
+    # Counts can change while paging. Keep observed rows and signal the gap,
+    # without fabricating a cursor or pretending that the provider ran dry.
+    if status["exhausted"] and len(items) < min(cap, status.get("reported_total", 0)):
+        status["exhausted"] = False
+        _page_error(status, ValueError("Pagination ended before the reported total"), len(items), token)
     return items, status
 
 
@@ -487,6 +528,7 @@ def search_pubmed(
     ids: list[str] = []
     if kind == "pmid":
         ids = [value]
+        status["exhausted"] = True
     else:
         term = {"doi": f'"{value}"[AID]', "pmcid": f'"{value}"[PMCID]'}.get(kind, value)
         start = 0
@@ -525,6 +567,8 @@ def search_pubmed(
                 break
             start += len(raw_batch)
             count = result.get("count")
+            if str(count).isdigit():
+                status.setdefault("reported_total", int(count))
             at_end = str(count).isdigit() and start >= int(count)
             if len(raw_batch) < size and str(count).isdigit() and not at_end:
                 _page_error(status, ValueError("PubMed returned a short page before its reported total"), len(ids), start)

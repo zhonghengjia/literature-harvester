@@ -104,7 +104,7 @@ def acquire_assets(doc, directory, client, config, *, local_only=False, reuse=Fa
                     attempted += 1
                     try:
                         raw, actual, _ = _fetch_bounded(client, url, byte_limit,
-                            "application/pdf,application/vnd.openxmlformats-officedocument.*,text/html,text/plain,image/*;q=0.8")
+                            "application/pdf,application/zip,application/vnd.openxmlformats-officedocument.*,text/html,text/plain,image/*;q=0.8")
                         item["url"] = redact_url(actual)
                     except Exception as exc:
                         item.update(status="unavailable", reason=getattr(exc, "code", type(exc).__name__))

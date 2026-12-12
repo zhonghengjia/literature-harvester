@@ -9,12 +9,12 @@ import time
 from pathlib import Path
 
 from .article_document import jats_document, render_document, element_reading_text, element_locator
-from .content_store import cached_pdf_document as pdf_document, verify_document_sources
+from .content_store import cached_pdf_document as pdf_document, indexed_document, verify_document_sources
 from .html_document import html_document
 from .downloader import user_agent, sha256_file, _safe_message, download_record
 from .fulltext import _fetch_bounded, MAX_XML_BYTES, FullTextError, verify_declared_md5
 from .http import HttpClient, is_web_url, redact_url, host_deferrals, restore_host_deferrals
-from .models import PaperRecord, candidate_request_key
+from .models import PaperRecord, candidate_request_key, normalize_doi, normalize_pmcid, normalize_pmid
 from .pmc import resolve_pmc_candidates, BUCKET_HOST, is_pmc_listing_candidate
 from .pipeline import create_run_dir, load_manifest, new_manifest, save_manifest, utc_now, effective_contact_email, _redact, enrich_records
 from .query_plan import candidate_id
@@ -52,6 +52,43 @@ def _qualified_jats(candidate, record):
             and candidate.get("pmcid") == record.pmcid and type(version) is int and version > 0
             and bool(candidate.get("license")) and candidate.get("oa_route") in {"open_access", "author_manuscript_tdm"}
             and url == f"https://{BUCKET_HOST}/{version_id}/{version_id}.xml")
+
+
+def _jats_candidates(record, candidates, client, config, attempts):
+    """Consult Europe PMC only after eligible PMC Cloud objects fail."""
+    yield from candidates
+    if not (record.pmid and record.pmcid and section(config, "sources")["europe_pmc"]):
+        return
+    base = "https://www.ebi.ac.uk/europepmc/webservices/rest/"
+    evidence = {"stage": "europe_pmc_eligibility", "source": "europe_pmc", "pmid": record.pmid}
+    attempts.append(evidence)
+    try:
+        response = client.get_json(base + "search", {"query": f"EXT_ID:{record.pmid} AND SRC:MED",
+            "format": "json", "resultType": "core", "pageSize": 1})
+        rows = response["resultList"]["result"]
+        if response.get("hitCount") != 1 or not isinstance(rows, list) or len(rows) != 1:
+            evidence["outcome"] = "not_uniquely_resolved"
+            return
+        row = rows[0]
+        if (row.get("source") != "MED" or normalize_pmid(row.get("id")) != record.pmid or
+                (row.get("pmid") and normalize_pmid(row["pmid"]) != record.pmid) or
+                normalize_pmcid(row.get("pmcid")) != record.pmcid or
+                (record.doi and row.get("doi") and normalize_doi(row["doi"]) != record.doi)):
+            evidence["outcome"] = "identity_mismatch"
+            return
+        license_text = row.get("license")
+        if (row.get("isOpenAccess") != "Y" or row.get("inEPMC") != "Y" or not isinstance(license_text, str)
+                or license_text.strip().casefold() in {"", "unknown", "none", "null", "n/a", "tdm"}):
+            evidence["outcome"] = "no_verified_oa"
+            return
+        evidence["outcome"] = "resolved"
+        retracted = row.get("isRetracted")
+        yield {"source": "europe_pmc", "url": base + record.pmcid + "/fullTextXML", "kind": "jats",
+               "pmid": record.pmid, "pmcid": record.pmcid, "license": license_text, "oa_route": "open_access",
+               "evidence_use": {"Y": "retracted_do_not_use_as_active_evidence",
+                                "N": "not_flagged_retracted"}.get(retracted, "status_unknown")}
+    except Exception as exc:
+        evidence.update(outcome=getattr(exc, "code", "metadata_error"), retry_at=getattr(exc, "retry_at", ""))
 
 
 def _remote_document(clone, directory, config, client, pdf_options, contact, attempts):
@@ -141,7 +178,7 @@ def acquire_document(record, directory, config, env, *, local_only=False, local_
                 attempts.append({"stage": "resolve", "url": redact_url(listing["url"]), "outcome": getattr(exc, "code", "error"),
                                  "error": _safe_message(exc, contact), "retry_at": getattr(exc, "retry_at", "")})
         seen = set()
-        for candidate in candidates:
+        for candidate in _jats_candidates(clone, candidates, client, config, attempts):
             if candidate["url"] in seen:
                 continue
             seen.add(candidate["url"])
@@ -155,11 +192,13 @@ def acquire_document(record, directory, config, env, *, local_only=False, local_
                     stream.write(raw)
                 source = {"artifact": str(raw_path.resolve()), "url": redact_url(actual),
                           "candidate": candidate, "acquired_at": utc_now()}
-                attempts.append({"stage": "jats", "url": redact_url(candidate["url"]), "outcome": "extracted"})
+                attempts.append({"stage": "jats", "source": candidate["source"],
+                                 "url": redact_url(candidate["url"]), "outcome": "extracted"})
                 break
             except Exception as exc:
                 doc = None
-                attempts.append({"stage": "jats", "url": redact_url(candidate["url"]), "outcome": getattr(exc, "code", "error"),
+                attempts.append({"stage": "jats", "source": candidate["source"],
+                                 "url": redact_url(candidate["url"]), "outcome": getattr(exc, "code", "error"),
                                  "error": _safe_message(exc, contact), "retry_at": getattr(exc, "retry_at", "")})
     if doc is None and record.local_pdf and local_html is None:
         try:
@@ -193,6 +232,7 @@ def acquire_document(record, directory, config, env, *, local_only=False, local_
     result = {"candidate_id": record.extra.get("candidate_id") or candidate_id(record), "title": record.title,
               "status": "content_unavailable", "attempts": attempts, "ai_reading_status": "not_submitted"}
     if doc is not None:
+        doc["candidate_id"] = result["candidate_id"]
         doc["source"] = source
         acquire_assets(doc, directory, client, config, local_only=local_only)
         document_path = directory / "document.json"
@@ -207,7 +247,8 @@ def acquire_document(record, directory, config, env, *, local_only=False, local_
 
 
 def prepare_content(manifest_path, output_dir, config, *, local_only=False, max_records=None,
-                    batch_size=None, max_seconds=None, resume_index=None, env=None, local_html=None):
+                    batch_size=None, max_seconds=None, resume_index=None, env=None, local_html=None,
+                    repair_invalid=False):
     settings = section(config, "content")
     max_records = positive(settings["max_records"] if max_records is None else max_records, "max_records", zero=True)
     batch_size = positive(settings["batch_size"] if batch_size is None else batch_size, "batch_size")
@@ -219,42 +260,66 @@ def prepare_content(manifest_path, output_dir, config, *, local_only=False, max_
             raise ValueError("--local-html requires exactly one selected record and a new content run without --resume-index")
         local_only = True
     env = dict(os.environ) if env is None else env
-    prior, previous = {}, {}
-    valid_ids = set(_candidate_map(records))
+    prior, previous, invalid = {}, {}, {}
+    by_id = _candidate_map(records)
+    if repair_invalid and not resume_index:
+        raise ValueError("--repair-invalid requires --resume-index")
     if resume_index:
         previous = read_json(resume_index)
+        if not isinstance(previous, dict) or previous.get("schema_version", 1) != 1:
+            raise ValueError("Unsupported resume index")
         if previous.get("source_manifest_sha256") != sha256_file(manifest_path):
             raise ValueError("Resume content index refers to a different frozen manifest")
+        if not isinstance(previous.get("records"), list):
+            raise ValueError("Invalid resume records")
         for item in previous["records"]:
+            if (not isinstance(item, dict) or not isinstance(item.get("candidate_id"), str)
+                    or not isinstance(item.get("status"), str)):
+                raise ValueError("Invalid resume record")
             ident = item["candidate_id"]
-            if ident not in valid_ids or ident in prior:
+            if ident not in by_id or ident in prior:
                 raise ValueError("Resume index contains unknown or duplicate candidate IDs")
             prior[ident] = item
             if item.get("status") == "extracted":
-                path = Path(item["document"])
-                if sha256_file(path) != item["document_sha256"]:
-                    raise ValueError("Resume document checksum changed")
-                doc = read_json(path)
-                if sha256_file(Path(doc["source"]["artifact"])) != doc["source_sha256"]:
-                    raise ValueError("Resume source artifact checksum changed")
-                verify_document_sources(doc)
+                try:
+                    checked, binding = indexed_document(item, by_id[ident])
+                    if binding == "legacy_unbound":
+                        raise ValueError("Document ownership cannot be verified")
+                    prior[ident] = {**item, "coverage": checked["coverage"], "gaps": checked["gaps"]}
+                except (KeyError, TypeError, ValueError, OSError, AttributeError) as exc:
+                    if not repair_invalid:
+                        raise ValueError("Invalid indexed document. Check ownership or checksum before reuse") from exc
+                    invalid[ident] = type(exc).__name__
+        if repair_invalid and prior.keys() != by_id.keys():
+            raise ValueError("Repair requires the complete frozen index")
     directory = create_run_dir("article-content", config, output_dir)
     config = bind_budget(config, env, directory)
     restore_host_deferrals(manifest.get("host_retry_at", {}))
     restore_host_deferrals(previous.get("host_retry_at", {}))
     index = {"schema_version": 1, "created_at": utc_now(), "source_manifest": str(manifest_path),
+             "repair_invalid": repair_invalid, "invalidated_documents": invalid,
              "source_manifest_sha256": sha256_file(manifest_path), "local_only": local_only,
              "selected_population": len(records), "max_records": max_records, "batch_size": batch_size,
              "max_seconds": max_seconds, "resume_index": str(Path(resume_index).resolve()) if resume_index else None,
              "local_html": str(Path(local_html).expanduser().resolve()) if local_html is not None else None,
              "records": [{"candidate_id": r.extra.get("candidate_id") or candidate_id(r),
                           "title": r.title, "status": "pending_budget", "ai_reading_status": "not_submitted"} for r in records]}
-    started, processed, reused = time.monotonic(), 0, 0
+    # Include every verified success in the first checkpoint. A stop during
+    # repair must not make a later, unaffected success look pending.
+    reused = 0
+    for position, row in enumerate(index["records"]):
+        ident = row["candidate_id"]
+        if ident not in invalid and ident in prior and (repair_invalid or prior[ident].get("status") == "extracted"):
+            index["records"][position] = prior[ident]
+            reused += int(prior[ident].get("status") == "extracted")
+    started, processed = time.monotonic(), 0
     def checkpoint():
         index["host_retry_at"] = host_deferrals()
         extracted = sum(r["status"] == "extracted" for r in index["records"])
         index["metrics"] = {"selected_population": len(records), "processed_records": processed,
             "reused_records": reused, "extracted_records": extracted, "ai_read_records": 0,
+            "recovered_invalid_records": sum(row["candidate_id"] in invalid and row["status"] == "extracted"
+                                             for row in index["records"]),
             "pending_records": sum(r["status"] == "pending_budget" for r in index["records"]),
             "content_acquisition_rate": extracted / len(records) if records else 0,
             "pdf_metrics_unchanged": True, "completed_batches": processed // batch_size}
@@ -262,19 +327,17 @@ def prepare_content(manifest_path, output_dir, config, *, local_only=False, max_
     checkpoint()
     for position, record in enumerate(records):
         ident = record.extra.get("candidate_id") or candidate_id(record)
-        if prior.get(ident, {}).get("status") == "extracted":
-            item = prior[ident]
-            reused += 1
-        elif (not max_records or processed < max_records) and (not max_seconds or time.monotonic()-started < max_seconds):
-            try:
-                options = {"local_html": local_html} if local_html is not None else {}
-                item = acquire_document(record, directory / f"article-{position+1:04d}", config, env, local_only=local_only, **options)
-            except Exception as exc:
-                item = {"candidate_id": ident, "title": record.title, "status": "content_unavailable",
-                        "error": _safe_message(exc, effective_contact_email(config, env)), "ai_reading_status": "not_submitted"}
-            processed += 1
-        else:
+        if ident not in invalid and (repair_invalid or prior.get(ident, {}).get("status") == "extracted"):
             continue
+        if (max_records and processed >= max_records) or (max_seconds and time.monotonic()-started >= max_seconds):
+            break
+        try:
+            options = {"local_html": local_html} if local_html is not None else {}
+            item = acquire_document(record, directory / f"article-{position+1:04d}", config, env, local_only=local_only, **options)
+        except Exception as exc:
+            item = {"candidate_id": ident, "title": record.title, "status": "content_unavailable",
+                    "error": _safe_message(exc, effective_contact_email(config, env)), "ai_reading_status": "not_submitted"}
+        processed += 1
         index["records"][position] = item
         checkpoint()
     checkpoint()

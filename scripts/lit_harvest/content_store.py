@@ -12,7 +12,7 @@ from uuid import uuid4
 from .article_document import pdf_document, PARSER_VERSION, render_document, element_reading_text, element_locator
 from .downloader import sha256_file
 from .identity import _pdf_backend
-from .models import PaperRecord
+from .models import PaperRecord, normalize_title
 from .pipeline import create_run_dir
 from .query_plan import digest_json
 from .settings import section, positive
@@ -97,6 +97,47 @@ def load_document(path, *, allow_unread_asset_recovery=False):
     doc = json.loads(path.read_text(encoding="utf-8"))
     verify_document_sources(doc, allow_unread_asset_recovery=allow_unread_asset_recovery)
     return doc, sha256_file(path)
+
+
+def indexed_document(item, record):
+    """Validate bytes and ownership together, including pre-binding documents."""
+    path = Path(item["document"])
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != item["document_sha256"]:
+        raise ValueError("Indexed document checksum changed")
+    doc = json.loads(raw.decode("utf-8-sig"))
+    verify_document_sources(doc)
+    bound = doc.get("candidate_id")
+    if bound is not None and bound != item["candidate_id"]:
+        raise ValueError("Document belongs to another candidate")
+    article = doc.get("article", {})
+    identity = doc.get("identity_record", {})
+    if (not isinstance(doc.get("coverage"), dict) or not isinstance(doc.get("gaps"), list)
+            or not isinstance(doc.get("elements"), list) or not isinstance(article, dict)
+            or not isinstance(identity, dict)):
+        raise ValueError("Incomplete indexed document structure")
+    if not article and not identity:
+        return doc, "legacy_unbound"
+    expected = set(record.identity_keys)
+    for field in ("doi", "pmid", "pmcid", "arxiv_id"):
+        if record_value := getattr(record, field):
+            if identity.get(field) and identity[field] != record_value:
+                raise ValueError("Indexed document identifier conflict")
+    if any(normalize_title(obj["title"]) != record.normalized_title
+           for obj in (article, identity) if obj.get("title")):
+        raise ValueError("Indexed document title conflict")
+    ids = set(article.get("ids", []))
+    primary = ("doi:", "pmid:", "pmcid:", "arxiv:")
+    for prefix in primary:
+        frozen = {key for key in expected if key.startswith(prefix)}
+        observed = {key for key in ids if key.startswith(prefix)}
+        if frozen and observed and observed != frozen:
+            raise ValueError("Indexed article identifier conflict")
+    if not bound and not any(k.startswith(primary + ("openalex:", "semantic_scholar:")) for k in ids & expected):
+        return doc, "legacy_unbound"
+    if not doc["elements"] or doc.get("format") not in {"jats", "html", "pdf"}:
+        raise ValueError("Missing article content or unsupported format")
+    return doc, "candidate_id" if bound else "legacy_identifiers"
 
 
 def write_document(directory, doc):

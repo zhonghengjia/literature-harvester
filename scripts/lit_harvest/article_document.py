@@ -8,7 +8,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 from .fulltext import _parse_jats, FullTextError
 from .identity import _pdf_backend, verify_pdf_identity
-from .models import normalize_doi
+from .models import normalize_doi, normalize_pmid
 from .settings import DEFAULT_CONFIG, positive
 
 PARSER_VERSION = "article-document/4"
@@ -24,6 +24,10 @@ def text(node):
 
 def children(node, name):
     return [n for n in node if tag(n) == name]
+
+
+def has_text_cells(rows):
+    return any(cell.get("text", "").strip() for row in rows for cell in row)
 
 
 def first(node, name):
@@ -48,6 +52,10 @@ def jats_document(raw, record, *, max_bytes=DEFAULT_CONFIG["resources"]["xml_byt
     dois.discard("")
     if record.doi and dois and dois != {record.doi}:
         raise FullTextError("JATS DOI conflicts with the requested article", code="identity_mismatch")
+    pmids = {normalize_pmid(text(n)) for n in meta
+             if tag(n) == "article-id" and n.get("pub-id-type", "").lower() == "pmid"}
+    if record.pmid and pmids and pmids != {record.pmid}:
+        raise FullTextError("JATS PMID conflicts with the requested article", code="identity_mismatch")
     body = next(iter(children(root, "body")), None)
     if body is None or not text(body):
         raise FullTextError("JATS body is missing or empty", code="no_usable_body")
@@ -102,7 +110,7 @@ def jats_document(raw, record, *, max_bytes=DEFAULT_CONFIG["resources"]["xml_byt
                                  for cell in row if tag(cell) in {"td", "th"}])
             element = add(node, "table", section, rows=rows, caption=text(first(node, "caption")),
                           footnotes=[text(n) for n in node.iter() if tag(n) == "fn"], source_xml=ET.tostring(node, encoding="unicode"))
-            if not rows:
+            if not has_text_cells(rows):
                 doc["gaps"].append({"element_id": element["id"], "reason": "table_has_no_parsed_cells"})
         elif kind in {"inline-formula", "disp-formula"}:
             add(node, "formula", section, source_xml=ET.tostring(node, encoding="unicode"), interpretation="not_verified")
@@ -255,7 +263,8 @@ def element_locator(doc, element, start=0, end=None):
             "element_id": element["id"], "text_sha256": hashlib.sha256(value.encode()).hexdigest(),
             "char_start": start, "char_end": end, "offset_basis": "element_reading_text_unicode_codepoints",
             **({"object_source": element["object_source"]} if element.get("object_source") else {}),
-            **{k: element[k] for k in ("page", "bbox", "xml_path", "dom_path", "source_id", "section") if k in element}}
+            **{k: element[k] for k in ("page", "bbox", "xml_path", "dom_path", "source_id", "section",
+                                        "archive_member", "member_sha256") if k in element}}
 
 
 def render_document(doc):

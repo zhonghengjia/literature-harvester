@@ -6,13 +6,16 @@ Extraction is not an assertion that a model read/understood its contents.
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import posixpath
 import re
+import stat
 import zipfile
 from xml.etree import ElementTree as ET
 from .fulltext import FullTextError
 from .identity import _pdf_backend
+from .article_document import has_text_cells
 
 OBJECT_PARSER = "declared-object/1"
 
@@ -36,6 +39,38 @@ def _text(node):
 
 def _cell(value, **extra):
     return {"text": value, "header": False, "rowspan": "1", "colspan": "1", **extra}
+
+
+def _supplement_members(archive, max_bytes):
+    """Parse one declared ZIP layer in memory. Member names are never file paths."""
+    elements, gaps = [], []
+    for info in archive.infolist():
+        if info.is_dir():
+            continue
+        name = info.filename
+        if not re.search(r"\.(pdf|csv|tsv|txt)$", name, re.I):
+            gaps.append({"reason": "unsupported_archive_member", "archive_member": name})
+            continue
+        try:
+            data = archive.read(info)
+            if (data.startswith(b"PK\x03\x04") or zipfile.is_zipfile(io.BytesIO(data))
+                    or name.lower().endswith(".pdf") != data.startswith(b"%PDF-")):
+                raise FullTextError("Nested or mislabeled object", code="unsupported_archive_member")
+            parsed = parse_object(data, name=name, max_bytes=max_bytes)
+            location = {"archive_member": name, "member_sha256": hashlib.sha256(data).hexdigest()}
+            for element in parsed["elements"]:
+                if element["kind"] == "table" and not has_text_cells(element["rows"]):
+                    gaps.append({"reason": "empty_member_table", **location})
+                elif element["text"].strip():
+                    elements.append({**element, **location, "section": [name]})
+                else:
+                    gaps.append({"reason": "empty_archive_member", **location})
+            gaps.extend({**gap, **location} for gap in parsed["gaps"])
+        except Exception as exc:
+            gaps.append({"reason": getattr(exc, "code", "archive_member_failed"), "archive_member": name})
+    if not elements:
+        raise FullTextError("ZIP contains no usable supported text", code="unsupported_asset")
+    return elements, gaps
 
 
 def parse_object(raw, *, name="", max_bytes=100 * 1024 * 1024):
@@ -79,9 +114,11 @@ def parse_object(raw, *, name="", max_bytes=100 * 1024 * 1024):
             names = {i.filename for i in infos}
             if (len(infos) > 2048 or len(names) != len(infos) or
                     sum(i.file_size for i in infos) > max_bytes or
-                    any(i.flag_bits & 1 or i.filename.startswith(("/", "\\")) or
+                    any(i.flag_bits & 1 or stat.S_ISLNK(i.external_attr >> 16) or
+                        i.orig_filename != i.filename or re.match(r"^[a-zA-Z]:", i.filename)
+                        or i.filename.startswith(("/", "\\")) or
                         ".." in i.filename.replace("\\", "/").split("/") for i in infos)):
-                raise FullTextError("Unsafe or excessive Office archive", code="unsafe_object_archive")
+                raise FullTextError("Unsafe or excessive archive", code="unsafe_object_archive")
             if any("vbaproject" in n.casefold() for n in names):
                 raise FullTextError("Macro-bearing Office file not parsed", code="active_office_content")
             if "word/document.xml" in names:
@@ -180,8 +217,11 @@ def parse_object(raw, *, name="", max_bytes=100 * 1024 * 1024):
                         caption=sheet.get("name", ""), footnotes=[], merged_ranges=merges,
                         office_part=part, worksheet_state=sheet.get("state", "visible"))
                 gaps.append({"reason": "spreadsheet_styles_dates_formulas_and_charts_not_interpreted"})
+            elif re.search(r"\.zip(?:$|[?#])", name, re.I):
+                fmt = "zip"
+                elements, gaps = _supplement_members(archive, max_bytes)
             else:
-                raise FullTextError("Only declared DOCX/XLSX archives are parsed", code="unsupported_asset")
+                raise FullTextError("Unsupported archive type", code="unsupported_asset")
     elif raw.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"II*\x00", b"MM\x00*")) or (raw.startswith(b"RIFF") and raw[8:12] == b"WEBP"):
         fmt = "webp" if raw.startswith(b"RIFF") else "png" if raw.startswith(b"\x89PNG") else "jpg" if raw.startswith(b"\xff") else "gif" if raw.startswith(b"GIF") else "tiff"
         gaps.append({"reason": "image_requires_visual_interpretation"})
@@ -197,5 +237,6 @@ def parse_object(raw, *, name="", max_bytes=100 * 1024 * 1024):
             add("paragraph", value)
     else:
         raise FullTextError("Unsupported declared object", code="unsupported_asset")
-    return {"parser": OBJECT_PARSER, "format": fmt, "elements": elements, "gaps": gaps,
+    return {"parser": "supplement-zip/1" if fmt == "zip" else OBJECT_PARSER,
+            "format": fmt, "elements": elements, "gaps": gaps,
             "ai_reading_status": "not_submitted", "content_interpreted": False}

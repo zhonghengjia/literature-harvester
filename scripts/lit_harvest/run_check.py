@@ -2,14 +2,18 @@
 from collections import Counter
 from pathlib import Path
 
-from .content_store import load_document
+from .article_document import has_text_cells
+from .content_store import indexed_document
 from .downloader import sha256_file
+from .inventory import inspect_inventory
 from .outcomes import PDF_STATUSES
 from .pipeline import load_manifest
 from .reading import _candidate_map, read_json
 
 
 ROUTE_ACTIONS = {
+    "partial_budget": "Continue expand with the same seeds and saved state in a new directory.",
+    "seed_identity_error": "Check the seed identifiers. Start a fresh expansion after resolving the conflict.",
     "error": "Inspect provider errors or its retry deadline before rerunning the saved query in a fresh discovery.",
     "partial": "Preserve the existing hits. Check the failed page or missing identifiers before repeating the saved route.",
     "disabled": "Check whether this source should be enabled in the next discovery.",
@@ -37,13 +41,23 @@ def _search_checks(manifest):
                 status = "zero_results"
             elif type(limit) is int and type(count) is int and count >= limit and exhausted is not True:
                 status = "quota_reached"
-        output.append({"route_id": route["id"], "source": route["source"], "status": status,
+        expansion = manifest.get("lineage", {}).get("expansion_state")
+        if expansion and outcome.get("error_type") == "SeedIdentityError":
+            status = "seed_identity_error"
+        action = ROUTE_ACTIONS.get(status)
+        if outcome.get("error_type") == "openalex_basic_page_limit":
+            action = "Keep the first 10000 rows. A new deep cursor search requires a configured OpenAlex key."
+        elif outcome.get("http_status") == 401:
+            action = "Review this provider's authentication and pagination requirements."
+        output.append({"route_id": route["id"], "source": "openalex" if expansion else route["source"], "status": status,
+                       "http_status": outcome.get("http_status"), "paging_mode": outcome.get("paging_mode"),
                        "count": count, "limit": limit, "exhausted": exhausted,
+                       "reported_total": outcome.get("reported_total"), "error_type": outcome.get("error_type"),
                        "skipped_rows": outcome.get("skipped_rows"),
                        "missing_requested_ids": outcome.get("missing_requested_ids", []),
                        "unexpected_response_ids": outcome.get("unexpected_response_ids", []),
                        "duplicate_response_ids": outcome.get("duplicate_response_ids", []),
-                       "retry_at": outcome.get("retry_at"), "next_action": ROUTE_ACTIONS.get(status)})
+                       "retry_at": outcome.get("retry_at"), "next_action": action})
     return output
 
 
@@ -92,7 +106,7 @@ def _content_checks(path, manifest_sha, candidate_ids):
     return results, sha256_file(Path(path))
 
 
-def _content_check(item):
+def _content_check(item, record):
     if item is None:
         return {"status": "not_checked"}
     status = item["status"]
@@ -102,14 +116,29 @@ def _content_check(item):
             if status == "pending_budget" else
             "Inspect content attempts before trying another eligible source or verified local input.")}
     try:
-        path = Path(item["document"])
-        if sha256_file(path) != item["document_sha256"]:
-            raise ValueError("Document digest differs")
-        document, _ = load_document(path)
-    except (KeyError, TypeError, ValueError, OSError):
+        document, binding = indexed_document(item, record)
+        gaps = sorted({gap["reason"] for gap in document["gaps"]})
+        elements = [e for e in document["elements"] if not e.get("object_source")]
+        tables = [e for e in elements if e["kind"] == "table"]
+        with_cells = sum(has_text_cells(table.get("rows", [])) for table in tables)
+        # Older JATS documents predate content_role. Only a body path proves
+        # the paragraph belongs to the article body, not an abstract or note.
+        body = [e for e in elements if e["kind"] == "paragraph" and
+                (e.get("content_role") == "body" or
+                 (not e.get("content_role") and document.get("format") == "jats"
+                  and e.get("xml_path", "").startswith("/article[1]/body[1]/")))]
+        assets = document.get("asset_summary", {})
+        details = {"body_paragraph_chars": sum(len(e["text"].strip()) for e in body)
+                   if document.get("format") in ("jats", "html") else None,
+                   "pdf_text_chars": sum(len(e["text"]) for e in elements if e["kind"] == "pdf_text")
+                   if document.get("format") == "pdf" else None,
+                   "native_tables": len(tables), "tables_with_text_cells": with_cells,
+                   "supplement_elements": sum(e["kind"] == "supplement" for e in elements),
+                   "linked_objects_with_text": assets.get("text_extracted_objects"),
+                   "pending_asset_references": len(assets.get("pending", []))}
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
         return {"status": "content_integrity_error", "next_action":
-                "Restore the original artifact or run content into a fresh directory without this index."}
-    gaps = sorted({gap["reason"] for gap in document["gaps"]})
+                "Use content --resume-index with --repair-invalid in a new directory, or restore the verified source."}
     actions = []
     if "page_limit" in gaps:
         actions.append("content-next")
@@ -117,22 +146,27 @@ def _content_check(item):
         actions.append("assets-resume")
     if gaps and not actions:
         actions.append("review_extraction_gaps")
-    return {"status": "extracted_with_gaps" if gaps else "extracted", "document": str(path),
-            "format": document.get("format"), "body_text_chars": document["coverage"].get("body_text_chars"),
+    return {"status": "extracted_with_gaps" if gaps else "extracted", "document": item["document"],
+            "format": document.get("format"), "identity_binding": binding, **details,
+            "ownership_action": "verify_before_use_or_reextract" if binding == "legacy_unbound" else None,
+            "body_text_chars": document["coverage"].get("body_text_chars", details["body_paragraph_chars"]),
+            "source": document["source"].get("candidate", {}).get("source"),
+            "evidence_use": document["source"].get("candidate", {}).get("evidence_use", "status_unknown"),
             "gap_codes": gaps, "next_actions": actions}
 
 
-def check_run(manifest_path, content_index=None):
+def check_run(manifest_path, content_index=None, *, known_ids=None):
     manifest_path = Path(manifest_path).resolve()
     manifest, records = load_manifest(manifest_path)
     manifest_sha = sha256_file(manifest_path)
     by_id = _candidate_map(records)
     indexed, index_sha = _content_checks(content_index, manifest_sha, by_id.keys())
     routes = _search_checks(manifest)
+    inventory = inspect_inventory(manifest, by_id, routes, known_ids)
     findings, issue_stats = [], Counter()
     for ident, record in by_id.items():
         pdf_status, action = _pdf_check(record)
-        content = _content_check(indexed.get(ident))
+        content = _content_check(indexed.get(ident), record)
         attempt_counts = Counter((str(a.get("stage", "")), str(a.get("outcome", "")), str(a.get("source", "")))
                                  for a in record.attempts if a.get("outcome") not in ATTEMPT_SUCCESS)
         if pdf_status not in {"verified_pdf", "duplicate_pdf", "fulltext_only", "pending"}:
@@ -145,10 +179,28 @@ def check_run(manifest_path, content_index=None):
                              for key, count in sorted(attempt_counts.items())],
                          "content": content})
     selection = manifest.get("source_status", {}).get("selection", {})
+    verified = [row["content"] for row in findings if row["content"].get("identity_binding")
+                in {"candidate_id", "legacy_identifiers"}]
+    known = inventory.get("known")
+    if known:
+        by_candidate = {row["candidate_id"]: row["content"]["status"] for row in findings}
+        for item in known["items"]:
+            if item["status"] == "selected":
+                item["content_status"] = by_candidate[item["candidate_ids"][0]]
     return {
         "schema_version": 1, "source_manifest": str(manifest_path), "source_manifest_sha256": manifest_sha,
         "content_index_sha256": index_sha, "selected_records": len(records),
-        "discovered_records": selection.get("deduplicated_records"),
+        "inventory": inventory,
+        "discovered_records": inventory["inventory_records"] if inventory["inventory_records"] is not None
+                              else selection.get("deduplicated_records"),
+        "content_summary": {"checked": bool(content_index), "verified_documents": len(verified),
+            "legacy_unbound": sum(r["content"].get("identity_binding") == "legacy_unbound" for r in findings),
+            "by_format": dict(Counter(c["format"] for c in verified)),
+            "with_body_paragraphs": sum(bool(c["body_paragraph_chars"]) for c in verified),
+            "with_pdf_text": sum(bool(c["pdf_text_chars"]) for c in verified),
+            "with_text_tables": sum(bool(c["tables_with_text_cells"]) for c in verified),
+            "with_pending_assets": sum(bool(c["pending_asset_references"]) for c in verified),
+            "ai_reading_evaluated": False},
         "outside_selected_queue": selection.get("outside_selected_cap"),
         "search_routes": routes, "search_status_counts": dict(Counter(row["status"] for row in routes)),
         "pdf_status_counts": dict(Counter(row["pdf_status"] for row in findings)),

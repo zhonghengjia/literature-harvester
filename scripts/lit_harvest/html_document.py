@@ -14,7 +14,7 @@ from html.parser import HTMLParser
 import re
 from urllib.parse import urlparse
 
-from .article_document import _document
+from .article_document import _document, has_text_cells
 from .fulltext import FullTextError
 from .models import normalize_doi, normalize_pmid, normalize_title
 
@@ -274,7 +274,7 @@ def _table_fields(table, container, *, table_page=False):
             "caption_dom_path": captions[0].path if captions else "", "footnote_dom_paths": paths,
             "container_dom_path": container.path, "source_html": source_html(table or container),
             "source_container_html": source_html(container), "resource_references": list(dict.fromkeys(r["href"] for r in refs)),
-            "declared_resources": refs, "resource_status": "inline_extracted" if any(rows) else "not_acquired"}
+            "declared_resources": refs, "resource_status": "inline_extracted" if has_text_cells(rows) else "not_acquired"}
 
 
 def _extract(parser, raw, record, *, table_target="", table_page=False):
@@ -310,7 +310,7 @@ def _extract(parser, raw, record, *, table_target="", table_page=False):
         e = add(loc, "table", source_id=source_id, **({"content_role": "linked_table", "section_kind": "linked_table"} if table_page else {}), **fields)
         if table_target:
             e["parent_table_id"] = table_target
-        if not any(fields["rows"]):
+        if not has_text_cells(fields["rows"]):
             doc["gaps"].append({"element_id": e["id"], "reason": "table_has_no_parsed_cells",
                                 "declared_link_count": len(fields["declared_resources"])})
 
@@ -411,8 +411,8 @@ def _extract(parser, raw, record, *, table_target="", table_page=False):
     if unresolved:
         doc["gaps"].append({"reason": "unresolved_cross_references", "ids": unresolved})
     body = [e for e in doc["elements"] if e["content_role"] == "body"]
-    usable = (any(e["kind"] == "table" and any(e["rows"]) for e in doc["elements"]) if table_page else
-              any((e["kind"] == "paragraph" and e["text"]) or (e["kind"] == "table" and any(e["rows"])) for e in body))
+    usable = (any(e["kind"] == "table" and has_text_cells(e["rows"]) for e in doc["elements"]) if table_page else
+              any((e["kind"] == "paragraph" and e["text"]) or (e["kind"] == "table" and has_text_cells(e["rows"])) for e in body))
     if not usable:
         raise FullTextError("No explicitly marked scientific article body; abstract/backmatter is not full text", code="no_usable_body")
     doc["gaps"].append({"reason": "HTML_figures_formulas_supplements_not_verified"})
@@ -447,7 +447,7 @@ def table_page_document(raw, html, parent_record, declared_table_id=None):
     doc_identity = _identity(parser, parent_record, table_page=True)
     doc = _extract(parser, raw, parent_record, table_target=(declared_table_id or "").strip(), table_page=True)
     tables = [e for e in doc["elements"] if e["kind"] == "table"]
-    if len(tables) != 1 or not any(tables[0]["rows"]):
+    if len(tables) != 1 or not has_text_cells(tables[0]["rows"]):
         raise FullTextError("Declared table must identify exactly one nonempty table", code="identity_mismatch")
     doc["html_identity_basis"] = doc_identity
     doc["parent_table_id"] = declared_table_id

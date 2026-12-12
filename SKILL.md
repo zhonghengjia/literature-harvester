@@ -12,7 +12,7 @@ Turn a topic, title or scholarly identifier into an auditable literature invento
 - **Find literature or examine detailed content:** read [research-reading.md](references/research-reading.md). Build a bounded query plan, use `discover`, inspect the complete candidate inventory, record screening decisions, then prepare article content and source-linked reading inputs. The host AI performs the reading; these scripts do not invoke an external LLM or certify understanding.
 - **Download a requested number of PDFs or retrieve known identifiers:** use the established `run` workflow below. A failed PDF does not prove that readable text is unavailable; the independent `content` operation can also be used with an existing manifest.
 - **Retry a known pool:** use `resume` in a fresh directory. It verifies existing files and never repeats discovery or changes the frozen population.
-- **Diagnose an existing run:** use `run-check` with its manifest and, if available, the same run's content index. Review failed or capped routes, queued records, file integrity, and extraction gaps before choosing the appropriate continuation. See [research-reading.md](references/research-reading.md).
+- **Diagnose and recover:** use `run-check` with the manifest and its matching content index. Supply `--known-ids` when the user has anchor papers. Inspect the full inventory, route overlap, queue, article ownership and extraction gaps. Use the proposed assessment list for unreviewed overflow, the separate lookup plans for absent identifiers, or `content --resume-index ... --repair-invalid` for mismatched files. See [research-reading.md](references/research-reading.md).
 - **Zotero:** read [zotero-local-api.md](references/zotero-local-api.md), check status and prepare a plan. Obtain explicit approval immediately before `zotero-import --confirm-write`; preserve parent items when attachment work is partial.
 - **User-downloaded files:** read [browser-handoff.md](references/browser-handoff.md). This is explicit file handoff, not automatic EasyPubMedicine control.
 - **Saved article HTML:** use `content --manifest <single-record-manifest> --local-html <saved.html> --output-dir <new-content>`. This is offline, checks citation identity and explicit article body, copies exact bytes and leaves the source unchanged. It does not control the plugin that saved it.
@@ -35,6 +35,7 @@ Use an available Python 3.11+ interpreter with PyMuPDF or pypdf; no new model de
 
 ~~~powershell
 python scripts/literature_harvester.py discover --plan query-plan.json --queue-size 25 --output-dir "<new-search>" --config config.toml
+python scripts/literature_harvester.py run-check --manifest "<new-search>/manifest.json" --known-ids known.json --output-dir "<new-check>"
 python scripts/literature_harvester.py coverage-plan --plan query-plan.json --additional-per-source 50 --output-dir "<new-strategy>"
 python scripts/literature_harvester.py discover --plan query-plan.json --original-only --output-dir "<original-only-control>"
 python scripts/literature_harvester.py work-families --manifest "<search>/manifest.json" --output-dir "<new-families>"
